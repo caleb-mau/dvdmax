@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+"""DVDMax: interactive DVD restoration for Apple Silicon."""
+import argparse
+import json
+import os
+import platform
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+from fractions import Fraction
+from pathlib import Path
+
+VERSION = "0.2.0"
+SIZES = {"1080p": (1920,1080), "1440p": (2560,1440), "4k": (3840,2160), "8k": (7680,4320), "max": (7680,4320)}
+class Error(Exception): pass
+def say(message): print(message, file=sys.stderr, flush=True)
+def run(args, capture=False):
+    args = [str(x) for x in args]
+    p = subprocess.run(args, stdout=subprocess.PIPE if capture else None,
+                       stderr=subprocess.PIPE if capture else None, text=True)
+    if p.returncode:
+        raise Error(f"{args[0]} failed ({p.returncode}): {(p.stderr or '').strip()[-1000:]}")
+    return p.stdout if capture else None
+def ff(*args): run(["ffmpeg","-hide_banner","-nostdin","-y",*args])
+def probe(*args):
+    return json.loads(run(["ffprobe","-v","error","-show_streams","-show_format","-show_chapters","-of","json",*args], True))
+def tracks(info, kind): return [s for s in info.get("streams",[]) if s.get("codec_type")==kind]
+def video(info):
+    v=tracks(info,"video")
+    if not v: raise Error("No video stream found")
+    return v[0]
+def sar(v):
+    try:
+        r=Fraction(v.get("sample_aspect_ratio","1:1").replace(":","/"))
+        return r if r>0 else Fraction(1)
+    except (ValueError,ZeroDivisionError,AttributeError): return Fraction(1)
+def even(x): return max(2,round(float(x)/2)*2)
+def square(v):
+    w,h=int(v["width"]),int(v["height"]); r=sar(v)
+    return (even(w*r),even(h)) if r>=1 else (even(w),even(h/r))
+def target(v,bounds):
+    r=Fraction(v["width"],v["height"])*sar(v); w,h=bounds
+    return (w,min(h,even(w/r))) if r>=Fraction(w,h) else (min(w,even(h*r)),h)
+def bounds(s):
+    if s.lower() in SIZES: return SIZES[s.lower()]
+    m=re.fullmatch(r"(\d+)x(\d+)",s.lower())
+    if not m: raise Error("Choose 1080p, 1440p, 4k, 8k or WIDTHxHEIGHT")
+    w,h=map(int,m.groups())
+    if min(w,h)<2 or w%2 or h%2 or max(w,h)>7680 or w*h>7680*4320: raise Error("Invalid dimensions (8K pixel budget, even sizes)")
+    return w,h
+def child(path,name):
+    return next((p for p in path.iterdir() if p.name.casefold()==name.casefold()),None)
+def source(path):
+    p=Path(path).expanduser().resolve()
+    if not p.exists(): raise Error(f"Input not found: {p}")
+    if p.is_dir():
+        nested=child(p,"VIDEO_TS")
+        folder=nested if nested and nested.is_dir() else p
+        ifo=child(folder,"VIDEO_TS.IFO")
+        if not ifo or not ifo.is_file(): raise Error("Folder lacks VIDEO_TS.IFO; select a complete DVD folder")
+        if not any(x.suffix.lower()==".vob" for x in folder.iterdir()): raise Error("DVD folder contains no VOB files")
+        # libdvdread accepts the DVD root or the directory containing the IFO files.
+        return p,True,ifo,(p.parent.name if p.name.lower()=="video_ts" else p.name)
+    if p.suffix.lower()==".iso" or str(p).startswith("/dev/"): return p,True,None,p.stem
+    if p.name.lower()=="video_ts.ifo": return source(p.parent)
+    return p,False,None,p.stem
+def ifo_title_count(ifo):
+    if ifo is None:return None
+    try:
+        with ifo.open("rb") as f:
+            head=f.read(2048)
+            if head[:12]!=b"DVDVIDEO-VMG":return None
+            sector=struct.unpack_from(">I",head,0xc4)[0]
+            if not sector:return None
+            f.seek(sector*2048)
+            count=struct.unpack(">H",f.read(2))[0]
+            return count if 1<=count<=99 else None
+    except (OSError,struct.error):return None
+def dvd_opts(p,title,preindex=False):
+    return ["-f","dvdvideo","-title",str(title),"-preindex",str(int(preindex)),str(p)]
+def require_dvd():
+    if not re.search(r"\bdvdvideo\b",run(["ffmpeg","-hide_banner","-demuxers"],True)):
+        raise Error("FFmpeg needs the dvdvideo demuxer (libdvdnav and libdvdread). Run dvdmax doctor.")
+def scan_titles(p,ifo):
+    # lsdvd reads navigation metadata without decoding the entire disc.
+    if shutil.which("lsdvd"):
+        try:
+            raw=run(["lsdvd","-Ox",p],True); root=ET.fromstring(raw[raw.index("<lsdvd"):])
+            result=[]
+            for t in root.findall("track"):
+                n=int(t.findtext("ix","0")); seconds=float(t.findtext("length","0"))
+                if n>0:result.append((n,seconds))
+            if result:return result
+        except (Error,ValueError,ET.ParseError):pass
+    count=ifo_title_count(ifo)
+    if not count:return []
+    if count==1:return [(1,None)]
+    say(f"Scanning {count} DVD titles. Install lsdvd for faster metadata scans.")
+    result=[]
+    for n in range(1,count+1):
+        try:
+            i=probe(*dvd_opts(p,n)); video(i)
+            val=i.get("format",{}).get("duration"); seconds=float(val) if val and val!="N/A" else None
+            result.append((n,seconds))
+        except (Error,ValueError): continue
+    return result
+def choose(prompt, options, default=0):
+    for i,(value,label) in enumerate(options,1):say(f"  {i}. {label}"+(" (default)" if i==default+1 else ""))
+    while True:
+        s=input(f"{prompt} [{default+1}]: ").strip()
+        if not s:return options[default][0]
+        if s.isdigit() and 1<=int(s)<=len(options):return options[int(s)-1][0]
+        say("Enter a number from the menu.")
+def ask_yes(prompt,default=True):
+    while True:
+        s=input(prompt+(" [Y/n]: " if default else " [y/N]: ")).strip().lower()
+        if not s:return default
+        if s in ("y","yes","n","no"):return s.startswith("y")
+def engine_path():return os.environ.get("DVDMAX_ENGINE","metalfx-upscale")
+def engines():
+    native=platform.system()=="Darwin" and platform.machine()=="arm64" and shutil.which(engine_path())
+    return ([("apple","Apple VideoToolbox AI (highest quality, 10-bit)"),("metalfx","MetalFX Spatial (faster)")] if native else [])+[("lanczos","Lanczos (non-AI fallback)")]
+def positive(s):
+    x=float(s)
+    if not 0<x<1e8:raise argparse.ArgumentTypeError("must be positive and finite")
+    return x
+def doctor():
+    for n in ("ffmpeg","ffprobe","lsdvd",engine_path()):say(f"{n}: {shutil.which(n) or 'not installed'}")
+    if not all(shutil.which(n) for n in ("ffmpeg","ffprobe")):raise Error("Install FFmpeg")
+    require_dvd()
+    say("DVD navigation: available. Native ML/8K must be verified by a preview.")
+def start(v):
+    try:return float(v.get("start_time",0))
+    except (TypeError,ValueError):return 0.
+def duration(i):
+    v=video(i)
+    try:return float(v["duration"])
+    except (KeyError,TypeError,ValueError):pass
+    try:
+        h,m,s=v["tags"]["DURATION"].split(":")
+        return int(h)*3600+int(m)*60+float(s)-start(v)
+    except (KeyError,TypeError,ValueError):raise Error("Missing video duration for verification")
+def fps(v):
+    for k in ("avg_frame_rate","r_frame_rate"):
+        try:
+            r=float(Fraction(v[k]))
+            if 0<r<=240:return r
+        except (KeyError,ValueError,ZeroDivisionError):pass
+    return 30.
+def filters(v,mode,denoise):
+    if v.get("color_transfer") in ("smpte2084","arib-std-b67"):raise Error("HDR input not supported")
+    w,h=square(v); f=[]
+    if mode=="auto":f+=["bwdif=mode=send_frame:parity=auto:deint=interlaced"]
+    elif mode=="bob":f+=["bwdif=mode=send_field:parity=auto:deint=all"]
+    elif mode=="film":f+=["fieldmatch","yadif=deint=interlaced","decimate"]
+    if denoise:f+=["hqdn3d=1.2:1.0:2.0:1.5"]
+    color=v.get("color_space")
+    if color not in ("bt709","bt470bg","smpte170m","smpte240m","bt2020nc"):
+        color="bt470bg" if v["height"]==576 else "smpte170m" if v["height"]<=480 else "bt709"
+    prim=v.get("color_primaries")
+    if prim not in ("bt709","bt470bg","smpte170m","smpte240m","bt2020"):prim="bt2020" if color=="bt2020nc" else color
+    trc=v.get("color_transfer")
+    if trc not in ("bt709","gamma28","gamma22","smpte170m","smpte240m","bt2020-10","bt2020-12"):trc="bt709"
+    rng="pc" if v.get("color_range")=="pc" else "tv"
+    return ",".join(f+[f"scale={w}:{h}:flags=lanczos","setsar=1",f"colorspace=ispace={color}:iprimaries={prim}:itrc={trc}:irange={rng}:all=bt709:range=tv:format=yuv422p10"])
+def verify(out,normal,original,size,preview):
+    a,b,c=probe(out),probe(normal),probe(original); v=video(a)
+    if (v["width"],v["height"])!=size or sar(v)!=1:raise Error("Output size or aspect mismatch")
+    if abs(duration(a)-duration(b))>max(.5,3/fps(video(b))):raise Error("Video duration mismatch")
+    for kind in ("audio","subtitle"):
+        x,y=tracks(c,kind),tracks(a,kind)
+        if [s.get("codec_name") for s in x]!=[s.get("codec_name") for s in y]:raise Error(f"{kind} stream mismatch")
+        if kind=="audio":
+            for old,new in zip(x,y):
+                if abs((start(old)-start(video(c)))-(start(new)-start(v)))>.12:raise Error("Audio/video start offset mismatch")
+    if len(a.get("chapters",[]))!=len(c.get("chapters",[])):raise Error("Chapter count mismatch")
+    if preview and duration(a)>preview+1:raise Error("Preview exceeds requested duration")
+    say("Verified resolution, duration, stream codecs/counts, audio start offsets and chapter count.")
+def convert(a,src,out,dvd):
+    if dvd:require_dvd()
+    if a.engine!="lanczos" and not any(k==a.engine for k,_ in engines()):raise Error("Native engine unavailable; run ./install.sh --with-engine on Apple Silicon")
+    out=out.expanduser().resolve()
+    if out.suffix.lower()!=".mkv" or out==src:raise Error("Output must be a different MKV path")
+    if out.exists() and not a.overwrite:raise Error(f"Output already exists: {out}")
+    out.parent.mkdir(parents=True,exist_ok=True)
+    work=Path(a.work_dir).expanduser().resolve() if a.work_dir else out.parent
+    work.mkdir(parents=True,exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".dvdmax-",dir=work) as tmp, tempfile.TemporaryDirectory(prefix=".dvdmax-output-",dir=out.parent) as dest:
+        t=Path(tmp); original=t/"source.mkv"; normal=t/"normal.mov"; scaled=t/"scaled.mp4"; partial=Path(dest)/"result.mkv"
+        inp=[*dvd_opts(src,a.title,not bool(a.preview))[:-1],"-i",src] if dvd else ["-i",src]
+        trim=["-t",str(a.preview)] if a.preview else []
+        say("[1/5] Extracting DVD title / original audio, subtitles and chapters")
+        ff(*inp,*trim,"-map","0:v:0","-map","0:a?","-map","0:s?","-map_chapters","0","-c","copy","-avoid_negative_ts","make_zero",original)
+        info=probe(original); v=video(info); size=target(v,bounds(a.size))
+        if size[0]<square(v)[0] or size[1]<square(v)[1]:raise Error("Target is smaller than source")
+        say(f"[2/5] Restoring {v['width']}x{v['height']} video, correcting aspect and color")
+        ff("-i",original,"-map","0:v:0","-an","-sn","-vf",filters(v,a.deinterlace,a.denoise),"-fps_mode","passthrough","-c:v","prores_ks","-profile:v","3","-pix_fmt","yuv422p10le","-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709","-color_range","tv",normal)
+        norm=probe(normal); size=target(video(norm),bounds(a.size))
+        rate=a.bitrate or max(8,round(size[0]*size[1]*fps(video(norm))*.16/1e6))
+        say(f"[3/5] {a.engine} upscaling to {size[0]}x{size[1]} ({rate} Mbps)")
+        if a.engine=="lanczos":
+            enc=["-c:v","hevc_videotoolbox","-allow_sw","0","-pix_fmt","p010le"] if platform.system()=="Darwin" else ["-c:v","libx265","-preset","fast","-pix_fmt","yuv420p10le"]
+            ff("-i",normal,"-an","-vf",f"scale={size[0]}:{size[1]}:flags=lanczos,setsar=1","-fps_mode","passthrough",*enc,"-b:v",f"{rate}M","-tag:v","hvc1","-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709",scaled)
+        else:
+            cmd=[engine_path(),normal,scaled,"--engine","ml" if a.engine=="apple" else "metalfx","--size",f"{size[0]}x{size[1]}","--bitrate",str(rate)]
+            if a.engine=="apple" and a.download_model:cmd+=["--download-model"]
+            run(cmd)
+        say("[4/5] Remuxing original audio, subtitles and chapter metadata")
+        delta=start(v)-start(info.get("format",{}))
+        ff("-itsoffset",str(delta),"-i",scaled,"-i",original,"-map","0:v:0","-map","1:a?","-map","1:s?","-map_chapters","1","-map_metadata","1","-c","copy","-avoid_negative_ts","make_zero",partial)
+        say("[5/5] Validating output")
+        verify(partial,normal,original,size,a.preview)
+        if a.overwrite:os.replace(partial,out)
+        else:
+            try:os.link(partial,out)
+            except FileExistsError:raise Error("Output appeared during conversion; not overwritten")
+    say(f"Saved: {out}")
+    return out
+def wizard(a,src,dvd,ifo,name):
+    say(f"\nDVDMax {VERSION} | {name}\n")
+    if dvd:
+        require_dvd()
+        if a.title is None:
+            titles=scan_titles(src,ifo)
+            if titles:
+                titles.sort(key=lambda t:(t[1] is not None,t[1] or 0),reverse=True)
+                opts=[(n,f"Title {n}"+(f" · {int(s)//60}m {int(s)%60:02}s" if s is not None else "")) for n,s in titles]
+                if len(opts)==1:a.title=opts[0][0];say(f"Selected {opts[0][1]}")
+                else:a.title=choose("DVD title",opts)
+            else:
+                say("Title metadata unavailable; default is title 1. Install lsdvd for automatic ISO/disc title listings.")
+                a.title=int(input("DVD title [1]: ").strip() or "1")
+    a.title=a.title or 1
+    if a.size is None:a.size=choose("Resolution",[("1080p","1080p"),("1440p","1440p"),("4k","4K UHD (recommended)"),("8k","8K UHD (maximum)")],2)
+    if a.engine is None:a.engine=choose("Upscaling engine",engines())
+    if a.engine=="apple" and not a.download_model:a.download_model=ask_yes("Allow macOS to download Apple's AI model if needed?")
+    if a.deinterlace is None:a.deinterlace="auto"
+    if a.denoise is None:a.denoise=False
+    say("Restoration: automatic deinterlacing, aspect ratio and SDR color correction.")
+    if ask_yes("Change advanced restoration settings?",False):
+        a.deinterlace=choose("Deinterlacing",[("auto","Automatic flagged-frame deinterlacing"),("bob","Double-rate deinterlacing (interlaced TV)"),("film","Inverse telecine (film only)"),("off","No deinterlacing")])
+        a.denoise=ask_yes("Apply mild noise reduction?",a.denoise)
+    directory=Path.home()/"Movies"/"DVDMax"
+    filename=f"{name}"+(f" - Title {a.title:02}" if dvd else "")+f" - {a.size.upper()}.mkv"
+    default=directory/filename
+    out=Path(a.output or (input(f"Output file [{default}]: ").strip() or str(default))).expanduser()
+    if out.exists() and not a.overwrite:
+        if not ask_yes(f"Replace {out}?",False):raise Error("Cancelled; existing file retained")
+        a.overwrite=True
+    mode="preview" if a.preview else choose("Action",[("preview","Preview first 10 seconds, then choose whether to convert"),("full","Convert full title"),("exit","Cancel")])
+    if mode=="exit":return
+    if a.title<1:raise Error("Title must be >= 1")
+    if mode=="preview":
+        a.preview=a.preview or 10
+        prev=out.with_name(out.stem+" - Preview"+out.suffix)
+        # Never overwrite an existing preview without consent.
+        old=a.overwrite;a.overwrite=False
+        if prev.exists():prev=out.with_name(out.stem+f" - Preview {os.getpid()}"+out.suffix)
+        convert(a,src,prev,dvd);a.overwrite=old
+        if platform.system()=="Darwin" and ask_yes("Open preview?"):
+            subprocess.run(["open",str(prev)],check=False)
+        if not ask_yes("Convert entire title with these settings?",False):return
+        a.preview=None
+    convert(a,src,out,dvd)
+def main(argv=None):
+    config=Path.home()/".local/share/dvdmax/ffmpeg-bin"
+    if config.is_file():
+        prefix=config.read_text().strip()
+        if prefix and Path(prefix,"ffmpeg").is_file():
+            os.environ["PATH"]=prefix+os.pathsep+os.environ.get("PATH","")
+    argv=list(sys.argv[1:] if argv is None else argv)
+    if argv==["doctor"]:
+        try:doctor();return 0
+        except Error as e:say(str(e));return 1
+    legacy=bool(argv and argv[0]=="convert")
+    if legacy:argv.pop(0)
+    p=argparse.ArgumentParser(description="DVDMax: pass a DVD volume or VIDEO_TS folder to open the wizard.")
+    p.add_argument("input");p.add_argument("output",nargs="?");p.add_argument("--version",action="version",version=VERSION)
+    p.add_argument("--title",type=int);p.add_argument("--size");p.add_argument("--engine",choices=["apple","metalfx","lanczos"])
+    p.add_argument("--deinterlace",choices=["auto","bob","film","off"]);p.add_argument("--denoise",action=argparse.BooleanOptionalAction,default=None)
+    p.add_argument("--bitrate",type=positive);p.add_argument("--preview",type=positive);p.add_argument("--work-dir")
+    p.add_argument("--overwrite",action="store_true");p.add_argument("--download-model",action="store_true");p.add_argument("--non-interactive",action="store_true")
+    a=p.parse_args(argv)
+    try:
+        for n in ("ffmpeg","ffprobe"):
+            if not shutil.which(n):raise Error(f"Missing {n}; see installation instructions")
+        src,dvd,ifo,name=source(a.input)
+        if a.title is not None and a.title<1:raise Error("Title must be >= 1")
+        if a.size:bounds(a.size)
+        if not legacy and not a.non_interactive and a.output is None:
+            wizard(a,src,dvd,ifo,name)
+        else:
+            if not a.output:raise Error("Output path required in noninteractive mode")
+            a.title=a.title or 1;a.size=a.size or "max";a.engine=a.engine or "apple";a.deinterlace=a.deinterlace or "auto"
+            convert(a,src,Path(a.output),dvd)
+        return 0
+    except (Error,OSError,ValueError,EOFError) as e:say(f"dvdmax: {e}");return 1
+    except KeyboardInterrupt:say("\nCancelled; incomplete output removed.");return 130
+if __name__=="__main__":sys.exit(main())
