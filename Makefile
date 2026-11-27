@@ -19,3 +19,11 @@ install: build/dvdmax
 	install -m 755 build/dvdmax "$(PREFIX)/dvdmax"
 clean:
 	rm -rf build
+
+CLANG_FORMAT ?= clang-format
+FORMAT_SOURCES := $(wildcard src/*.cpp src/*.hpp tests/*.cpp tests/*.hpp)
+.PHONY: format format-check
+format:
+	$(CLANG_FORMAT) -i $(FORMAT_SOURCES)
+format-check:
+	$(CLANG_FORMAT) --dry-run --Werror $(FORMAT_SOURCES)

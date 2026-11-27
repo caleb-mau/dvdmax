@@ -59,3 +59,14 @@ DVD title navigation (FFmpeg dvdvideo/libdvdnav/libdvdread), stream-copy extract
 Run tests with make test. C++ unit tests cover sizing, path detection, IFO count, restoration options and safe subprocess argument handling; CI also runs an interactive cancellation smoke test; physical discs, native engine builds, ML and 8K hardware encoding require end-to-end Mac verification.
 
 References: [FFmpeg DVD navigation](https://ffmpeg.org/ffmpeg-formats.html#dvdvideo), [Apple MetalFX](https://developer.apple.com/documentation/metalfx), [native engine](https://github.com/tsonubin/metafx-upscale).
+
+## Code formatting
+
+Use clang-format with the checked-in `.clang-format` configuration:
+
+```sh
+make format
+make format-check
+```
+
+Vendored third-party headers are excluded.
