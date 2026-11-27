@@ -1,6 +1,6 @@
 # DVDMax
 
-Interactive DVD restoration and upscaling for Apple Silicon. Pass the mounted DVD, its backup folder, a VIDEO_TS directory, an ISO, or a readable video file. No need to select individual VOBs.
+Interactive DVD restoration and upscaling for Apple Silicon. Native C++20 command-line application; no Python runtime. Pass the mounted DVD, its backup folder, a VIDEO_TS directory, an ISO, or a readable video file. No need to select individual VOBs.
 
 ## Installation
 
@@ -14,7 +14,11 @@ export PATH="$HOME/.local/bin:$PATH"
 dvdmax doctor
 ```
 
-The dependency installer installs Python and lsdvd, checks for the FFmpeg dvdvideo demuxer, and builds a DVD-capable FFmpeg via the homebrew-ffmpeg tap if necessary. An existing conflicting Homebrew FFmpeg installation may require manual resolution; the installer does not unlink or remove existing software. To use your own DVD-capable FFmpeg, omit --with-deps and ensure it is on PATH. Python 3.9+ required. The native engine is pinned to upstream [metafx-upscale](https://github.com/tsonubin/metafx-upscale) commit e205fce523407477ab8051085f15103c055e410e; requires compatible Xcode, and Apple AI requires macOS 26+ and supported hardware. The engine is an external Apache-2.0 project, not bundled or authored by DVDMax. The installer copies its license notices.
+The dependency installer installs lsdvd, checks for the FFmpeg dvdvideo demuxer, and builds a DVD-capable FFmpeg via the homebrew-ffmpeg tap if necessary. An existing conflicting Homebrew FFmpeg installation may require manual resolution; the installer does not unlink or remove existing software. To use your own DVD-capable FFmpeg, omit --with-deps and ensure it is on PATH. A C++20 compiler and make are required for source builds; prebuilt release archives include the C++ executable. The separately installed Swift native engine is pinned to upstream [metafx-upscale](https://github.com/tsonubin/metafx-upscale) commit e205fce523407477ab8051085f15103c055e410e; requires compatible Xcode, and Apple AI requires macOS 26+ and supported hardware. The engine is an external Apache-2.0 project, not bundled or authored by DVDMax. The installer copies its license notices.
+
+## Prebuilt release
+
+Download the platform archive from [GitHub Releases](https://github.com/caleb-mau/dvdmax/releases). Extract it and run `./install.sh --with-deps --with-engine` on Apple Silicon. The macOS executable does not bundle FFmpeg or the separately built Apple-native Swift engine. Linux builds support Lanczos for testing and automation only. On Linux, install FFmpeg/ffprobe and lsdvd using your package manager and run `./install.sh`.
 
 ## One-command wizard
 
@@ -52,6 +56,6 @@ Options include --deinterlace auto/bob/film/off, --denoise, --bitrate (Mbps), --
 
 DVD title navigation (FFmpeg dvdvideo/libdvdnav/libdvdread), stream-copy extraction, deinterlacing/aspect/color correction, ProRes intermediate, native scaling/encoding, original track remux and output verification. Full DVD reads preindex chapters; previews skip this expensive step. A preview may omit tracks that do not appear in its time range. The verification checks resolution, pixel aspect, duration, track codecs/count, audio start offset and chapter count, not full-frame visual fidelity or all subtitle timestamps. Temporary files are removed on normal errors or Ctrl-C, but a long movie may need tens of GB of scratch storage and there is no mid-file resume.
 
-Run tests with python3 -m unittest -v. Unit tests cover wizard flows, sizing, path detection, IFO count and restoration options; physical discs, native engine builds, ML and 8K hardware encoding require end-to-end Mac verification.
+Run tests with make test. C++ unit tests cover sizing, path detection, IFO count, restoration options and safe subprocess argument handling; CI also runs an interactive cancellation smoke test; physical discs, native engine builds, ML and 8K hardware encoding require end-to-end Mac verification.
 
 References: [FFmpeg DVD navigation](https://ffmpeg.org/ffmpeg-formats.html#dvdvideo), [Apple MetalFX](https://developer.apple.com/documentation/metalfx), [native engine](https://github.com/tsonubin/metafx-upscale).
