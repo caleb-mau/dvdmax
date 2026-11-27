@@ -1,0 +1,85 @@
+name: Build and release
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Existing tag to build and publish (optional)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux-x86_64
+          - os: macos-15
+            target: macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
+      - name: Verify runner architecture
+        shell: bash
+        run: |
+          case "${{ matrix.target }}" in
+            macos-arm64) test "$(uname -m)" = arm64 ;;
+            linux-x86_64) test "$(uname -m)" = x86_64 ;;
+          esac
+      - name: Build and unit test C++20
+        run: make -j2 test
+      - name: Install FFmpeg for Linux integration
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Run conversion smoke test
+        if: runner.os == 'Linux'
+        run: bash tests/integration.sh
+      - name: Package executable
+        shell: bash
+        run: |
+          mkdir -p dist/package
+          cp build/dvdmax install.sh README.md dist/package/
+          cp third_party/nlohmann/LICENSE.MIT dist/package/nlohmann-LICENSE.MIT
+          tar -czf "dist/dvdmax-${{ matrix.target }}.tar.gz" -C dist/package .
+          cd dist
+          shasum -a 256 "dvdmax-${{ matrix.target }}.tar.gz" > "dvdmax-${{ matrix.target }}.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dvdmax-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+  release:
+    if: startsWith(github.ref, 'refs/tags/v') || startsWith(inputs.release_tag, 'v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dvdmax-*
+          path: dist
+          merge-multiple: true
+      - name: Publish or update tagged release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.tar.gz dist/*.sha256 --clobber
+          else
+            gh release create "$TAG" dist/*.tar.gz dist/*.sha256 --verify-tag --generate-notes
+          fi
